@@ -1,0 +1,630 @@
+---
+title: "Zooplankton sdmTMB"
+output: html_document
+date: "2026-06-29"
+---
+
+
+```{r include=FALSE}
+library(tidyverse)
+library(readxl)
+library(ggplot2)
+library(DHARMa)
+library(sdmTMB)
+library(sf)
+library(rstan)
+library(tmbstan)
+```
+
+## Read in pre-filtered data and setup sdmTMB mesh
+This data was filtered in ZooplanktonPlots.Rmd and new columns were made to standardize potential predictor variables and add UTM coords
+```{r include=FALSE}
+densityFiltered <- read.csv("filteredZooplankton.csv")
+```
+
+Let's make our mesh. Look at ZooplanktonPlots.Rmd to see other mesh options that were considered and to compare mesh plots. I chose a mesh that was in between the most coarse and the most fine-scale.
+```{r echo=FALSE}
+mesh5 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 5)
+plot(mesh5)
+```
+
+## Start fitting models
+#### Build a null model
+Build the null model by excluding all predictor variables and turning off spatial and spatiotemporal. I am testing the gamma and lognormal distributions.
+```{r include=TRUE}
+nullFitGamma <- sdmTMB(
+  TotalCopesDensity ~ 1,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = Gamma(link = "log"),
+  spatial = "off"
+)
+sanity(nullFitGamma)
+
+nullFitLognormal <- sdmTMB(
+  TotalCopesDensity ~ 1,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+)
+sanity(nullFitLognormal)
+```
+
+Look at the qq residuals plot to compare the fits. The lognormal seems to capture the density distribution better.
+```{r echo=FALSE}
+simValsGam <- simulate(nullFitGamma, nsim = 100, type = "mle-mvn")
+dharma_residuals(simValsGam, nullFitGamma)
+
+simValsLog <- simulate(nullFitLognormal, nsim = 100, type = "mle-mvn")
+dharma_residuals(simValsLog, nullFitLognormal)
+```
+
+Looking at the yearly residuals for the lognormal fit. Seem pretty evenly distributed.
+```{r echo=FALSE}
+nullFit <- nullFitLognormal
+
+densityFiltered$resids <- residuals(nullFit, type = "mle-mvn")
+ggplot(densityFiltered, aes(X, Y, col = resids)) +
+  scale_colour_gradient2() +
+  geom_point() +
+  facet_wrap(~Year, ncol=14) +
+  coord_fixed() +
+  theme_bw()
+```
+
+Compare null model with and without spatial and spatiotemporal random fields. 
+```{r include=TRUE}
+# spatial
+SpNullFit <- sdmTMB(
+  TotalCopesDensity ~ 1,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+)
+sanity(SpNullFit)
+
+# spatiotemporal
+STNullFit <- sdmTMB(
+  TotalCopesDensity ~ 1,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(STNullFit)
+```
+
+Use AIC to compare the three models. AIC prefers the spatiotemporal model.
+```{r echo=FALSE}
+aicNull <- AIC(nullFit, SpNullFit, STNullFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicNull
+
+Nullbest <-STNullFit
+```
+
+### Decide whether to model covariates as linear or nonlinear (smoother)
+Run two models for each variable in question, first with spline smoother on the variable, then without and compare model fit.
+```{r include=TRUE}
+#temperature
+tempFitNonlinear <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+  )
+sanity(tempFitNonlinear)
+
+tempFitLinear <- sdmTMB(
+  TotalCopesDensity ~ stanTemp,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(tempFitLinear)
+```
+Smoother on temperature is preferred by AIC. 
+```{r echo=FALSE}
+aicTemp <- AIC(tempFitNonlinear, tempFitLinear) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicTemp
+```
+
+
+```{r include=TRUE}
+#salinity
+saltFitNonlinear <- sdmTMB(
+  TotalCopesDensity ~ s(stanSal),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(saltFitNonlinear)
+
+saltFitLinear <- sdmTMB(
+  TotalCopesDensity ~ stanSal,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(saltFitLinear)
+```
+
+AIC slightly prefers salinity as a linear term. Model with smoother also did not pass all sanity checks.
+```{r echo=FALSE}
+aicSalt <- AIC(saltFitNonlinear, saltFitLinear) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicSalt
+```
+
+
+```{r include=TRUE}
+#chlorophyll
+chlFitNonlinear <- sdmTMB(
+  TotalCopesDensity ~ s(stanChl, k=4), #must specify k because this model does not run otherwise
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(chlFitNonlinear)
+
+chlFitLinear <- sdmTMB(
+  TotalCopesDensity ~ stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(chlFitLinear)
+```
+AIC is negligible, so choose the simpler model: linear term for chlorophyll.
+```{r echo=FALSE}
+aicChl <- AIC(chlFitNonlinear, chlFitLinear) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicChl
+```
+
+
+Let's test some models with our predictors but no spatial or spatiotemporal effects first.
+1. These are singular predictor variables models.
+```{r include=TRUE}
+#temperature as only predictor
+tempFit <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+  )
+sanity(tempFit)
+```
+
+```{r inlcude=TRUE}
+#salinity as only predictor
+saltFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+  )
+sanity(saltFit)
+```
+
+```{r include=TRUE}
+#chlorophyll as only predictor
+chlFit <- sdmTMB(
+  TotalCopesDensity ~ stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+  )
+sanity(chlFit)
+```
+
+2. These are models with combinations of our three original predictor variables (salinity, temperature, and chlorophyll)
+```{r include=TRUE}
+#both temperature and salinity as predictors
+saltTempFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+  )
+sanity(saltTempFit)
+```
+
+```{r inlcude=TRUE}
+#both salinity and chlorophyll as predictors
+saltChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+  )
+sanity(saltChlFit)
+```
+
+```{r include=TRUE}
+#both temperature and chlorophyll as predictors
+tempChlFit <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp) + stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+  )
+sanity(tempChlFit)
+```
+
+```{r include=TRUE}
+#all three predictors
+saltTempChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + stanChl + s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off"
+  )
+sanity(saltTempChlFit)
+```
+
+Using AIC we can compare our models with predictor variables. AIC seems to prefer the model incorporating all three predictor variables.
+```{r echo=FALSE}
+aicPredictors <- AIC(saltFit, tempFit, chlFit, saltTempFit, saltChlFit, tempChlFit, saltTempChlFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicPredictors
+
+predictorBest <- saltTempChlFit
+```
+
+## Spatial Models
+These are our models with a singular predictor variable, now with spatial = "on".
+```{r include=TRUE}
+#temperature as only predictor
+SpTempFit <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+  )
+sanity(SpTempFit)
+```
+
+```{r include=TRUE}
+#salinity as only predictor
+SpSaltFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+)
+sanity(SpSaltFit)
+```
+
+```{r include=TRUE}
+#chlorophyll as only predictor
+SpChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+)
+sanity(SpChlFit)
+```
+
+These are our predictor combination models with spatial = "on".
+```{r include=TRUE}
+#both temperature and salinity as predictors
+spSaltTempFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+  )
+sanity(spSaltTempFit)
+```
+
+```{r include=TRUE}
+#both salinity and chlorophyll as predictors
+spSaltChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+  )
+sanity(spSaltChlFit)
+```
+
+```{r include=TRUE}
+#both temperature and chlorophyll as predictors
+spTempChlFit <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp) + stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+  )
+sanity(spTempChlFit)
+```
+
+```{r include=TRUE}
+#all three predictors
+spSaltTempChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + stanChl + s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on"
+  )
+sanity(spSaltTempChlFit)
+```
+
+Lets do an AIC comparison. AIC prefers the spatial model with only salinity and temperature as predictors.
+```{r echo=FALSE}
+aicSpatial <- AIC(SpSaltFit, SpTempFit, SpChlFit, spSaltTempFit, spSaltChlFit, spTempChlFit, spSaltTempChlFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicSpatial
+
+spatialBest <- spSaltTempFit
+```
+
+## Spatiotemporal Models
+These are the same models as in the previous section, just adding in spatiotemporal = "iid". We are choosing Year as our timescale.
+```{r include=TRUE}
+#temperature as only predictor
+stTempFit <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+  )
+sanity(stTempFit)
+```
+
+```{r include=TRUE}
+#salinity as only predictor
+stSaltFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(stSaltFit)
+```
+
+```{r include=TRUE}
+#chlorophyll as only predictor
+stChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(stChlFit)
+```
+
+```{r include=TRUE}
+#both temperature and salinity as predictors
+stSaltTempFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+  )
+sanity(stSaltTempFit)
+```
+
+```{r include=TRUE}
+#both salinity and chlorophyll as predictors
+stSaltChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+  )
+sanity(stSaltChlFit)
+```
+
+```{r include=TRUE}
+#both temperature and chlorophyll as predictors
+stTempChlFit <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp) + stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+  )
+sanity(stTempChlFit)
+```
+
+```{r include=TRUE}
+#all three predictors
+stSaltTempChlFit <- sdmTMB(
+  TotalCopesDensity ~ stanSal + stanChl + s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+  )
+sanity(stSaltTempChlFit)
+```
+
+AIC comparison for spatiotemporal models. AIC slightly prefers the spatiotemporal model with only temperature and chlorophyll.
+```{r echo=FALSE}
+aicSpatiotemporal <- AIC(stSaltFit, stTempFit, stChlFit, stSaltTempFit, stSaltChlFit, stTempChlFit, stSaltTempChlFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicSpatiotemporal
+
+spatiotemporalBest <- stTempChlFit
+```
+
+If we compare the best model from each group, we find that AIC prefers the spatiotemporal model with temperature and chlorophyll as predictors. Notably, the model with no predictors, but with spatiotemporal and spatial fields (Nullbest) performed better than the model with only predictors and the model with predictors but only a spatial field.
+```{r echo=FALSE}
+aicBest <- AIC(Nullbest, predictorBest, spatialBest, spatiotemporalBest) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicBest
+
+Best <- spatiotemporalBest
+```
+
+Let's look at the model diagnostics for this best model. The plots look pretty good, and model passes all sanity checks.
+```{r echo=FALSE}
+Best
+sanity(Best)
+tidy(Best)
+
+simValsBest <- simulate(Best, nsim = 500, type = "mle-mvn")
+resids <- dharma_residuals(simValsBest, Best, return_DHARMa = TRUE)
+plot(resids)
+
+densityFiltered$predicted <- predict(Best)$est
+plot(densityFiltered$predicted, log(densityFiltered$TotalCopesDensity + 1))
+abline(0, 1, col = "red")
+```
+
+
+We can test to see if the mesh used makes a difference. Delta AIC is negligible and the estimates given by the finest and coarsest mesh models are nearly the same. Maybe we could be using a coarser mesh for further modeling?
+```{r echo=FALSE}
+mesh15Best <- update(Best, mesh = make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 15))
+mesh10Best <- update(Best, mesh = make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 10))
+mesh2Best <- update(Best, mesh = make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 2))
+mesh05Best <- update(Best, mesh = make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 0.5))
+
+aicMesh <- AIC(mesh15Best, mesh10Best, Best, mesh2Best, mesh05Best) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicMesh
+
+tidy(mesh15Best)
+tidy(mesh05Best)
+```
+
+We can check if there is spatial confounding by comparing our best model to the same model but turning off spatial and spatiotemporal. There does not seem to be that much confounding based on little change in estimates.
+```{r echo=FALSE}
+tidy(Best)
+tidy(tempChlFit)
+```
+
+
+Use cross validation to compare log likelihood of our best fit to same formula without spatial random fields.
+```{r include=TRUE}
+cvBest <- sdmTMB_cv(
+  TotalCopesDensity ~ s(stanTemp) + stanChl,
+  data = densityFiltered,
+  mesh = mesh5, 
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year",
+  k_folds = 5
+)
+cvBest$fold_loglik
+cvBest$converged
+cvBest$sum_loglik
+
+cvNoRF <- sdmTMB_cv(
+  TotalCopesDensity ~ s(stanTemp) + stanChl,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "off",
+  k_folds = 5
+)
+cvNoRF$fold_loglik
+cvNoRF$converged
+cvNoRF$sum_loglik
+```
+
+I have not figured out how to get this to run to turn our model into a bayesian model...
+```{r include=TRUE}
+#fitBayes <- update(mesh15Best, bayesian = TRUE)
+#options(mc.cores = parallel::detectCores())
+#stanBest <- tmbstan::tmbstan(
+#  fitBayes$tmb_obj,
+#  iter = 1000,
+#  chains = 2,
+#  laplace = TRUE,
+#  seed = 8217)
+```
+
+## Deviance Explained
+Let's review how well each model explains the variance of the data.
+```{r echo=FALSE}
+dev_calc <- function(x) {
+  output = round(1 - deviance(x) / deviance(nullFit), 2)
+  return(output)
+}
+daic <- function(x) {
+  output = round(AIC(x) - AIC(Best), 1)
+  return(output)
+}
+deviance_explained <- data.frame(
+  NONSPATIAL = c(dev_calc(nullFit), dev_calc(tempFit), dev_calc(saltFit), dev_calc(chlFit),
+                 dev_calc(tempChlFit), dev_calc(saltChlFit), dev_calc(saltTempFit), dev_calc(saltTempChlFit)),
+  deltaAIC = c(daic(nullFit), daic(tempFit), daic(saltFit), daic(chlFit), daic(tempChlFit),
+                    daic(saltChlFit), daic(saltTempFit), daic(saltTempChlFit)),
+  SPATIAL = c(dev_calc(SpNullFit), dev_calc(SpTempFit), dev_calc(SpSaltFit), dev_calc(SpChlFit),
+              dev_calc(spTempChlFit), dev_calc(spSaltChlFit), dev_calc(spSaltTempFit), dev_calc(spSaltTempChlFit)),
+  deltaAIC = c(daic(SpNullFit), daic(SpTempFit), daic(SpSaltFit), daic(SpChlFit), daic(spTempChlFit),
+                 daic(spSaltChlFit), daic(spSaltTempFit), daic(spSaltTempChlFit)),
+  SPATIOTEMPORAL = c(dev_calc(STNullFit), dev_calc(stTempFit), dev_calc(stSaltFit), dev_calc(stChlFit),
+                     dev_calc(stTempChlFit), dev_calc(stSaltChlFit), dev_calc(stSaltTempFit), dev_calc(stSaltTempChlFit)),
+  deltaAIC = c(daic(STNullFit), daic(stTempFit), daic(stSaltFit), daic(stChlFit), daic(stTempChlFit),
+                        daic(stSaltChlFit), daic(stSaltTempFit), daic(stSaltTempChlFit)),
+  row.names = c("no predictors", "temperature only", "salinity only", "chlorophyll only",
+                "temperature and chlorophyll", "salinity and chlorophyll", "salinity and temperature",
+                "sal, temp, and chl")
+  )
+
+deviance_explained
+```
+
+
