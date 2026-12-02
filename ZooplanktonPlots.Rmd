@@ -1,0 +1,191 @@
+---
+title: "Zooplankton Exploration"
+output: html_document
+date: "2026-06-24"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+
+
+```{r}
+library(tidyverse)
+library(readxl)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(sdmTMB)
+```
+
+### Read in and filter data
+Filter out station depths greater than 500m, remove any rows with NA values for salinity, temperature, or chlorophyll, add a day of year column, and standardize all potential predictor variables.
+```{r}
+totaldensities <- read_excel("zooplanktondensities.xlsx")
+
+densityFiltered <- totaldensities %>% filter(StationDepth < 500) %>%
+                   drop_na(Temperature_20m, Salinity_20m, Upper5m_chl, StationDepth) %>%
+                   add_utm_columns(ll_names = c("Long", "Lat"),
+                                   utm_names = c("X", "Y"),
+                                   units = "km") %>% 
+                   mutate(
+                   `Sample Date` = as.Date(`Sample Date`, format = "%Y-%m-%d"),
+                   jan1 = as.Date(paste0(Year,"-01-01")),
+                   dayofyear = as.numeric(`Sample Date` - jan1 + 1),
+                   stanChl = scale(Upper5m_chl),
+                   stanTemp = scale(Temperature_20m),
+                   stanSal = scale(Salinity_20m),
+                   stanDay = scale(dayofyear),
+                   stanDepth = scale(StationDepth))
+
+#write.csv(densityFiltered, file = "filteredZooplankton.csv", row.names = FALSE)
+```
+
+
+### Plot data
+Look at the data distribution over months and years. Curious about the projects that collected the data.
+```{r}
+ggplot(data = densityFiltered, aes(x = `Sample Date`, y = TotalCopesDensity, color = Project)) +
+  geom_point() +
+  facet_wrap(~Month) +
+  theme_bw()
+
+```
+
+View densities at latitude and longitude.
+```{r}
+ggplot(data = densityFiltered, aes(y = Lat, x = Long, color = TotalCopesDensity)) +
+  geom_point() +
+  scale_color_viridis_c() +
+  theme_bw()
+```
+View distribution of densities.
+```{r}
+ggplot(data = densityFiltered, aes(x=TotalCopesDensity)) +
+  geom_density(linewidth = 0.7) +
+  theme_bw()
+```
+Where and when is the original data set missing data for salinity, chlorophyll, and temperature? Pink fill indicates presence of data, empty circles indicate NA values.
+```{r}
+filteredAll <- totaldensities %>%
+  drop_na(Temperature_20m, Salinity_20m,
+          Upper5m_chl) %>%
+  filter(StationDepth < 500)
+ggplot() +
+  geom_point(data = totaldensities %>% filter(StationDepth < 500), aes(y = Lat, x = Long),
+             shape = 1, size = 2, position = position_jitter()) +
+  geom_point(data = filteredAll, aes(x = Long, y = Lat), 
+             shape = 21, size = 2, 
+             color = "pink", fill = "hotpink", alpha = 0.2) +
+  theme_classic() +
+  facet_wrap(~Year)
+```
+
+### Model considerations
+Create mesh options by changing cutoff value in make_mesh(). Plot each mesh and compare node amounts. Let's use mesh5 in our model to start.
+```{r}
+mesh15 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 15)
+mesh10 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 10)
+mesh5 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 5)
+mesh2 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 2)
+mesh0_5 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 0.5)
+
+plot(mesh15)
+plot(mesh10)
+plot(mesh5)
+plot(mesh2)
+plot(mesh0_5)
+
+meshNodes <- data.frame(nodes = c(mesh15$mesh$n, mesh10$mesh$n, mesh5$mesh$n, mesh2$mesh$n, mesh0_5$mesh$n))
+meshNodes
+```
+
+
+Let's look at plots of temperature, salinity, chlorophyll, day of year, and station depth for trends.
+```{r}
+ggplot(densityFiltered, aes(x = stanTemp, y = log(TotalCopesDensity))) +
+  geom_point() +
+  geom_smooth() +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = stanSal, y = log(TotalCopesDensity))) +
+  geom_point() +
+  geom_smooth() +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = stanChl, y = log(TotalCopesDensity))) +
+  geom_point() +
+  geom_smooth() +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = stanDay, y = log(TotalCopesDensity))) +
+  geom_point() +
+  geom_smooth() +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = stanDepth, y = log(TotalCopesDensity))) +
+  geom_point() +
+  geom_smooth() +
+  theme_classic()
+```
+
+
+We can also look at plots for potential interactions between variables. None of these seem to indicate clear interactions.
+```{r}
+ggplot(densityFiltered, aes(x = Temperature_20m, y = log(TotalCopesDensity), 
+                            color = Salinity_20m < mean(Salinity_20m),
+                            fill = Salinity_20m < mean(Salinity_20m))) +
+  geom_point(alpha = 0.1) +
+  stat_smooth(method="lm") +
+  labs(title = "Effect of temperature on copepod density, 
+       binned by whether salinity is above or below average") +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = Temperature_20m, y = log(TotalCopesDensity), 
+                            color = Upper5m_chl < mean(Upper5m_chl),
+                            fill = Upper5m_chl < mean(Upper5m_chl))) +
+  geom_point(alpha = 0.1) +
+  stat_smooth(method="lm") +
+  labs(title = "Effect of temperature on copepod density, 
+       binned by whether chl is above or below average") +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = Salinity_20m, y = log(TotalCopesDensity), 
+                            color = Upper5m_chl < mean(Upper5m_chl),
+                            fill = Upper5m_chl < mean(Upper5m_chl))) +
+  geom_point(alpha = 0.1) +
+  stat_smooth(method="lm") +
+  labs(title = "Effect of salinity on copepod density, 
+       binned by whether chl is above or below average") +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = Temperature_20m, y = log(TotalCopesDensity), 
+                            color = StationDepth < 200,
+                            fill = StationDepth < 200)) +
+  geom_point(alpha = 0.1) +
+  stat_smooth(method="lm") +
+  labs(title = "Effect of temperature on copepod density, 
+       binned by whether depth is above or below 200m") +
+  theme_classic()
+
+ggplot(densityFiltered, aes(x = Upper5m_chl, y = log(TotalCopesDensity), 
+                            color = StationDepth < 200,
+                            fill = StationDepth < 200)) +
+  geom_point(alpha = 0.1) +
+  stat_smooth(method="lm") +
+  labs(title = "Effect of chlorophyll on copepod density, 
+       binned by whether depth is above or below 200m") +
+  theme_classic()
+```
+
+Look at correlation matrix.
+```{r}
+cor(densityFiltered[, c("Upper5m_chl", "Temperature_20m", "Salinity_20m", "StationDepth", 
+                        "dayofyear", "Lat", "Long", "TotalCopesDensity")], use = "complete.obs")
+```
+
+
+
+
+
+
