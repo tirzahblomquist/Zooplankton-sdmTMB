@@ -1,0 +1,239 @@
+---
+title: "Zooplankton sdmTMB pt3"
+output: html_document
+date: "2026-07-30"
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(readxl)
+library(ggplot2)
+library(DHARMa)
+library(sdmTMB)
+library(sf)
+```
+
+This data was filtered in ZooplanktonPlots.Rmd and new columns were added for standardized predictor variables and UTM coords
+```{r}
+densityFiltered <- read.csv("filteredZooplankton.csv")
+```
+
+This is the mesh we have been working with so far. It has ~300 knots
+```{r}
+mesh5 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 5)
+plot(mesh5)
+```
+
+This is the best model that resulted from the tests done in "zooplankton sdmTMB pt2.Rmd". Predictor variables compared were temperature, salinity, chlorophyll, station depth, and day of year. AIC chose the model without salinity and chlorophyll, and with spatial and spatiotemporal random fields. Temperature, day of year, and depth all have a smoother on them.
+```{r}
+previousBest <- sdmTMB(
+  TotalCopesDensity ~ s(stanDepth) + s(stanDay) + s(stanTemp),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  time = "Year",
+  spatiotemporal = "iid"
+)
+summary(previousBest)
+```
+
+Test the model with spatiotemporal random fields as first-order autoregressive. This adds correlation between subsequent spatiotemporal random fields. Does this make sense biologically? Maybe if there are recurrent hotspots.
+```{r}
+ar1Fit <- update(previousBest, spatiotemporal = "ar1")
+sanity(ar1Fit)
+```
+
+Model with spatiotemporal random walk does not pass sanity check. Several warnings and potential non-convergence.
+```{r}
+rwFit <- update(previousBest, spatiotemporal = "rw")
+sanity(rwFit)
+```
+
+AIC prefers the autoregressive spatiotemporal random fields model over the independent and identically distributed model.
+```{r}
+spatioAIC <- AIC(previousBest, ar1Fit) %>%
+  mutate(deltaAIC = AIC - min(AIC))
+spatioAIC
+```
+
+Look at model diagnostics for AR1 fit. The spatiotemporal AR1 correlation of 0.44 indicates moderate, positive spatiotemporal correlation between subsequent years. Plots indicate good model fit.
+```{r}
+summary(ar1Fit)
+cAIC(ar1Fit, what = "EDF")
+
+simAR1 <- simulate(ar1Fit, nsim = 500, type = "mle-mvn")
+residsAR1 <- dharma_residuals(simAR1, ar1Fit, return_DHARMa = TRUE)
+plot(residsAR1)
+
+densityFiltered$predicted <- predict(ar1Fit)$est
+plot(densityFiltered$predicted, log(densityFiltered$TotalCopesDensity + 1))
+abline(0, 1, col = "red")
+```
+
+Brian Burke suggested spatiotemporal random fields that progress by month each year rather than including day of year as a predictor variable. Add a column for Month-by-year and change the time input in the model fit. This approach includes seasonality in the random fields rather than in the model formula. Keep the first order autoregressive format because a month should be correlated to the previous month (at least of the same year).
+```{r}
+densityFiltered <- densityFiltered %>%
+  rowwise() %>%
+  mutate(MonthByYear = as.numeric(paste0(Year, ".", Month))) %>%
+  ungroup()
+
+monthlyAR1Fit <- update(ar1Fit, 
+                       data = densityFiltered,
+                       formula. = TotalCopesDensity ~ s(stanDepth) + s(stanTemp),
+                       time = "MonthByYear")
+sanity(monthlyAR1Fit)
+```
+
+Look at model diagnostics. Spatiotemporal autocorrelation parameter is lower with this framework (rho = 0.19) indicating potentially weak correlation between one time step to the next. This seems weird because shouldn't month to month be more correlated than year to year? But our rho for yearly spatiotemporal random fields was 0.44. Maybe because we don't have data for a lot of months throughout the dataset, but we do have data for every single year.
+```{r}
+summary(monthlyAR1Fit)
+#cAIC(monthlyAR1Fit, what = "EDF")     #this code takes very long to run
+
+simMonthly <- simulate(monthlyAR1Fit, nsim = 500, type = "mle-mvn")
+residsMonthly <- dharma_residuals(simMonthly, monthlyAR1Fit, return_DHARMa = TRUE)
+plot(residsMonthly)
+
+densityFiltered$predicted <- predict(monthlyAR1Fit)$est
+plot(densityFiltered$predicted, log(densityFiltered$TotalCopesDensity + 1))
+abline(0, 1, col = "red")
+```
+Since correlation parameter is low, let's try with this monthly framework, but independent and identically distributed (IID) spatiotemporal random fields.
+```{r}
+monthlyIIDFit <- update(previousBest, 
+                        data = densityFiltered,
+                        formula. = TotalCopesDensity ~ s(stanDepth) + s(stanTemp),
+                        time = "MonthByYear")
+sanity(monthlyIIDFit)
+```
+
+AIC prefers the monthly over yearly spatiotemporal setup for both AR1 and IID. Delta AIC between monthly AR1 model and monthly IID model is negligible.
+```{r}
+monthlyAIC <- AIC(ar1Fit, monthlyAR1Fit, previousBest, monthlyIIDFit) %>%
+  mutate(deltaAIC = AIC - min(AIC))
+monthlyAIC
+```
+
+
+Since we might want to use this model for forecasting, let's use cross validation to compare predictive accuracy between the two models. All folds converged. Log likelihoods are similar across all folds for both models. Max gradients all look decent. Since IID model is simpler, maybe we abandon the AR1 setup since it does not seem to be performing the way we had thought it would.
+```{r}
+monthlyAR1_cv <- sdmTMB_cv(TotalCopesDensity ~ s(stanTemp) + s(stanDepth),
+  data = densityFiltered,
+  mesh = mesh5, 
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "ar1",
+  time = "MonthByYear",
+  k_folds = 4)
+
+monthlyIID_cv <- sdmTMB_cv(TotalCopesDensity ~ s(stanTemp) + s(stanDepth),
+  data = densityFiltered,
+  mesh = mesh5, 
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "MonthByYear",
+  k_folds = 4)
+
+monthlyAR1_cv$fold_loglik
+monthlyIID_cv$fold_loglik
+
+monthlyAR1_cv$sum_loglik
+monthlyIID_cv$sum_loglik
+
+monthlyAR1_cv$converged
+monthlyIID_cv$converged
+
+monthlyAR1_cv$max_gradients
+monthlyIID_cv$max_gradients
+```
+
+We can see how much more variance our model explains as compared to the null model by calculating the deviance explained. This is a pretty big improvement from the previous best model which had a deviance explained of 0.48.
+```{r}
+nullToCompare <- sdmTMB(
+  TotalCopesDensity ~ 1,
+  data = densityFiltered,
+  spatial = "off",
+  spatiotemporal = "off",
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+)
+
+devExplained <- 1 - deviance(monthlyIIDFit) / deviance(nullToCompare)
+devExplained
+```
+
+
+Let's try a time-varying intercept with the monthly spatiotemporal framework. This can account for seasonal shifts in the species' overall population abundance (maybe it can adjust for population changes sparked by the marine heatwave years).
+```{r}
+tvMonthlyIIDFit <- sdmTMB(
+  TotalCopesDensity ~ 0 + s(stanTemp) + s(stanDepth),
+  data = densityFiltered,
+  time_varying = ~ 1,
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "MonthByYear",
+  mesh = mesh5,
+  family = lognormal(link = "log"))
+sanity(tvMonthlyIIDFit)
+```
+
+AIC to compare with and without time-varying intercept. AIC prefers the model with the time-varying intercept. 
+```{r}
+tvAIC <- AIC(monthlyIIDFit, tvMonthlyIIDFit) %>%
+  mutate(deltaAIC = AIC - min(AIC))
+tvAIC
+
+tv_devExplained <- 1-deviance(tvMonthlyIIDFit) / deviance(nullToCompare)
+tv_devExplained
+```
+
+Let's look at model diagnostics for the time-varying model. The summary can tell us a lot about the model. Depth has a strong effect on density, temperature's effect is weaker but present. Changes in the time-varying intercepts may seem small, but they are on the log scale so it's actually a pretty decent amount (unfortunately we can't really see the effect of the 2014 marine heatwave in these intercept changes). The spatial SD is pretty small, so there is not a lot of persistence in spatial pattern (hotspots). The spatiotemporal SD is higher, showing that the spatial structure shifts independently from one time step to the next.
+```{r}
+summary(tvMonthlyIIDFit)
+#cAIC(tvMonthlyIIDFit, what = "EDF")     #this code takes very long to run
+
+simTVmonthly <- simulate(tvMonthlyIIDFit, nsim = 500, type = "mle-mvn")
+residsTVmonthly <- dharma_residuals(simTVmonthly, tvMonthlyIIDFit, return_DHARMa = TRUE)
+plot(residsMonthly)
+
+densityFiltered$predicted <- predict(tvMonthlyIIDFit)$est
+plot(densityFiltered$predicted, log(densityFiltered$TotalCopesDensity + 1))
+abline(0, 1, col = "red")
+```
+Now that we've changed the structure of the intercepts, let's check to see the deviance explained when we take out spatial and spatiotemporal random fields and rely only on covariates.
+```{r}
+tvCovariateFit <- sdmTMB(
+  TotalCopesDensity ~ 0 + s(stanTemp) + s(stanDepth),
+  data = densityFiltered,
+  time_varying = ~ 1,
+  spatial = "off",
+  spatiotemporal = "off",
+  time = "MonthByYear",
+  mesh = mesh5,
+  family = lognormal(link = "log"))
+
+cov_devExplained <- 1-deviance(tvCovariateFit) / deviance(nullToCompare)
+cov_devExplained
+```
+Test temperature as a spatially varying coefficient.
+```{r}
+svTempFit <- sdmTMB(
+  TotalCopesDensity ~ 0 + s(stanDepth),
+  data = densityFiltered,
+  time_varying = ~ 1,
+  spatial_varying = #temperature,
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "MonthByYear",
+  mesh = mesh5,
+  family = lognormal(link = "log")
+)
+```
+
+
+
+
+
+
+

@@ -1,0 +1,368 @@
+---
+title: "Zooplankton sdmTMB pt2"
+output: html_document
+date: "2026-07-23"
+---
+
+```{r include=FALSE}
+library(tidyverse)
+library(readxl)
+library(ggplot2)
+library(DHARMa)
+library(sdmTMB)
+library(sf)
+library(rstan)
+library(tmbstan)
+```
+
+## Read in pre-filtered zooplankton data
+This data was filtered in ZooplanktonPlots.Rmd and new columns were made to standardize potential predictor variables and add UTM coords
+```{r}
+densityFiltered <- read.csv("filteredZooplankton.csv")
+```
+
+```{r echo = FALSE}
+mesh5 <- make_mesh(data = densityFiltered, xy_cols = c("X", "Y"), cutoff = 5)
+plot(mesh5)
+```
+
+
+### Decide how to model covariates (linear or smoother)
+We already know from previous tests to use smoother on temperature and keep chlorophyll and salinity linear.
+Let's test station depth and day of year.
+```{r include=TRUE}
+#station depth 
+depthFitNonlinear <- sdmTMB(
+  TotalCopesDensity ~ s(stanDepth),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(depthFitNonlinear)
+
+depthFitLinear <- sdmTMB(
+  TotalCopesDensity ~ stanDepth,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(depthFitLinear)
+```
+
+AIC prefers a smoother on station depth.
+```{r}
+aicDepth <- AIC(depthFitNonlinear, depthFitLinear) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicDepth
+```
+
+
+```{r include=TRUE}
+#day of year 
+dayFitNonlinear <- sdmTMB(
+  TotalCopesDensity ~ s(stanDay),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(dayFitNonlinear)
+
+dayFitLinear <- sdmTMB(
+  TotalCopesDensity ~ stanDay,
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year"
+)
+sanity(dayFitLinear)
+```
+
+AIC prefers the model with smoother on day of year.
+```{r}
+aicDay <- AIC(dayFitNonlinear, dayFitLinear) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+aicDay
+```
+
+### Fully saturated model
+```{r}
+saturatedModel <- sdmTMB(
+  TotalCopesDensity ~ s(stanTemp) + stanChl + stanSal + s(stanDepth) + s(stanDay),
+  data = densityFiltered,
+  mesh = mesh5,
+  family = lognormal(link = "log"),
+  spatial = "on",
+  time = "Year",
+  spatiotemporal = "iid"
+)
+sanity(saturatedModel)
+```
+
+Run the model taking out only temperature predictor and compare to full model with AIC. AIC prefers for temperature to remain in the model.
+```{r}
+noTempFit <- update(saturatedModel, 
+                        formula. = TotalCopesDensity ~ stanChl + s(stanDay) + s(stanDepth) + stanSal)
+sanity(noTempFit)
+noTempaic <- AIC(saturatedModel, noTempFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+noTempaic
+```
+
+Run the model this time taking out only depth. AIC prefers for depth to stay in the model.
+```{r}
+noDepthFit <- update(saturatedModel, 
+                        formula. = TotalCopesDensity ~ s(stanTemp) + stanChl +stanSal + s(stanDay))
+sanity(noDepthFit)
+noDepthaic <- AIC(saturatedModel, noDepthFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+noDepthaic
+```
+
+Run the model again, this time removing the day of year predictor. AIC prefers to keep day of year in the model.
+```{r}
+noDayFit <- update(saturatedModel, 
+                        formula. = TotalCopesDensity ~ s(stanTemp) + stanChl +stanSal + s(stanDepth))
+sanity(noDayFit)
+noDayaic <- AIC(saturatedModel, noDayFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+noDayaic
+```
+
+Run the model without salinity this time. AIC very slightly prefers the model without salinity. Let's go forward without salinity in the model.
+```{r}
+noSalinityFit <- update(saturatedModel, 
+                        formula. = TotalCopesDensity ~ s(stanTemp) + stanChl + s(stanDepth) + s(stanDay))
+sanity(noSalinityFit)
+noSalaic <- AIC(saturatedModel, noSalinityFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+noSalaic
+```
+
+Run the model without salinity, this time also removing chlorophyll. AIC very slightly prefers to keep chlorophyll in, but since delta AIC is only 1.3, let's check with cross validation.
+```{r}
+noChlSalFit <- update(saturatedModel, 
+                        formula. = TotalCopesDensity ~ s(stanTemp) + s(stanDay) + s(stanDepth))
+sanity(noChlSalFit)
+noChlSalaic <- AIC(saturatedModel, noSalinityFit, noChlSalFit) %>%
+  mutate(deltaAIC = AIC-min(AIC))
+noChlSalaic
+```
+
+Neither model is consistently better than the other with cross validation. Therefore, we can just choose the simpler model without salinity or chlorophyll as predictors.
+```{r}
+salinity_cv <- sdmTMB_cv(
+  TotalCopesDensity ~ s(stanTemp) + s(stanDay) + s(stanDepth) + stanChl,
+  data = densityFiltered,
+  mesh = mesh5, 
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year",
+  k_folds = 5
+)
+salinity_cv$fold_loglik
+salinity_cv$sum_loglik
+
+salChl_cv <- sdmTMB_cv(
+  TotalCopesDensity ~ s(stanTemp) + s(stanDay) + s(stanDepth),
+  data = densityFiltered,
+  mesh = mesh5, 
+  family = lognormal(link = "log"),
+  spatial = "on",
+  spatiotemporal = "iid",
+  time = "Year",
+  k_folds = 5
+)
+salChl_cv$fold_loglik
+salChl_cv$sum_loglik
+```
+
+```{r}
+bestModel <- noChlSalFit
+summary(bestModel)
+cAIC(bestModel, what = "EDF")
+
+simBestModel <- simulate(bestModel, nsim = 500, type = "mle-mvn")
+residsBestModel <- dharma_residuals(simBestModel, bestModel, return_DHARMa = TRUE)
+plot(residsBestModel)
+
+densityFiltered$predicted <- predict(bestModel)$est
+plot(densityFiltered$predicted, log(densityFiltered$TotalCopesDensity + 1))
+abline(0, 1, col = "red")
+```
+
+
+### Deviance explained
+Now that we have a best model, we can quickly build all of the simpler models and calculate the deviance explained.
+Start with all of our spatiotemporal models.
+```{r}
+stDayDepth <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanDay) + s(stanDepth))
+stDayTemp <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanDay) + s(stanTemp))
+stDepthTemp <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanTemp) + s(stanDepth))
+
+sanity(stDayDepth)
+sanity(stDayTemp)
+sanity(stDepthTemp)
+```
+
+```{r}
+stDay <- dayFitNonlinear     #we already know that these two pass all sanity checks from earlier
+stDepth <- depthFitNonlinear
+stTemp <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanTemp))
+stNull <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ 1)
+sanity(stTemp)
+sanity(stNull)
+```
+
+
+Now let's build our spatial only models, conducting sanity checks along the way.
+```{r}
+spDayDepthTemp <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanDay) + s(stanDepth) + s(stanTemp),
+                      spatiotemporal = "off", time = NULL)
+spDayDepth <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanDay) + s(stanDepth),
+                      spatiotemporal = "off", time = NULL)
+spDayTemp <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanDay) + s(stanTemp),
+                      spatiotemporal = "off", time = NULL)
+spDepthTemp <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanDepth) + s(stanTemp),
+                      spatiotemporal = "off", time = NULL)
+
+sanity(spDayDepthTemp)
+sanity(spDayDepth)
+sanity(spDayTemp)
+sanity(spDepthTemp)
+```
+
+```{r}
+spDay <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanDay),
+                     spatiotemporal = "off", time = NULL)
+spDepth <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanDepth),
+                     spatiotemporal = "off", time = NULL)
+spTemp <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanTemp),
+                     spatiotemporal = "off", time = NULL)
+spNull <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ 1,
+                     spatiotemporal = "off", time = NULL)
+
+sanity(spDay)
+sanity(spDepth)
+sanity(spTemp)
+sanity(spNull)
+```
+
+
+Now let's build our models without any spatial random fields.
+```{r}
+DayDepthTemp <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanTemp) + s(stanDepth) +s(stanDay),
+                      spatiotemporal = "off", time = NULL,
+                      spatial = "off") 
+DayDepth <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanDay) + s(stanDepth),
+                      spatiotemporal = "off", time = NULL,
+                      spatial = "off")
+DayTemp <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanDay) + s(stanTemp),
+                      spatiotemporal = "off", time = NULL,
+                      spatial = "off")
+DepthTemp <- update(saturatedModel,
+                      formula. = TotalCopesDensity ~ s(stanTemp) + s(stanDepth),
+                      spatiotemporal = "off", time = NULL,
+                      spatial = "off")
+
+sanity(DayDepthTemp)
+sanity(DayDepth)
+sanity(DayTemp)
+sanity(DepthTemp)
+```
+
+```{r}
+Day <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanDay),
+                     spatiotemporal = "off", time = NULL,
+                     spatial = "off")
+Depth <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanDepth),
+                     spatiotemporal = "off", time = NULL,
+                     spatial = "off")
+Temp <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ s(stanTemp),
+                     spatiotemporal = "off", time = NULL,
+                     spatial = "off")
+Null <- update(saturatedModel,
+                     formula. = TotalCopesDensity ~ 1,
+                     spatiotemporal = "off", time = NULL,
+                     spatial = "off")
+
+sanity(Day)
+sanity(Depth)
+sanity(Temp)
+sanity(Null)
+```
+
+
+Now we can create our table for AIC comparison and deviance explained.
+```{r}
+dev_calc <- function(x) {
+  output = round(1 - deviance(x) / deviance(Null), 2)
+  return(output)
+}
+daic <- function(x) {
+  output = round(AIC(x) - AIC(bestModel), 1)
+  return(output)
+}
+
+deviance_explained <- data.frame(
+  NONSPATIAL = c(dev_calc(Null), dev_calc(Day), dev_calc(Depth), dev_calc(Temp),
+                 dev_calc(DayDepth), dev_calc(DayTemp), dev_calc(DepthTemp), dev_calc(DayDepthTemp)),
+  
+  deltaAIC = c(daic(Null), daic(Day), daic(Depth), daic(Temp), daic(DayDepth),
+                    daic(DayTemp), daic(DepthTemp), daic(DayDepthTemp)),
+  
+  SPATIAL = c(dev_calc(spNull), dev_calc(spDay), dev_calc(spDepth), dev_calc(spTemp),
+              dev_calc(spDayDepth), dev_calc(spDayTemp), dev_calc(spDepthTemp), dev_calc(spDayDepthTemp)),
+  
+  deltaAIC = c(daic(spNull), daic(spDay), daic(spDepth), daic(spTemp), daic(spDayDepth),
+                 daic(spDayTemp), daic(spDepthTemp), daic(spDayDepthTemp)),
+  
+  SPATIOTEMPORAL = c(dev_calc(stNull), dev_calc(stDay), dev_calc(stDepth), dev_calc(stTemp),
+                     dev_calc(stDayDepth), dev_calc(stDayTemp), dev_calc(stDepthTemp), dev_calc(bestModel)),
+  
+  deltaAIC = c(daic(stNull), daic(stDay), daic(stDepth), daic(stTemp), daic(stDayDepth),
+                        daic(stDayTemp), daic(stDepthTemp), daic(bestModel)),
+  
+  row.names = c("no predictors", "day of year only", "station depth only", "temperature only",
+                "day and depth", "day and temperature", "depth and temperature",
+                "day, depth, and temp")
+  )
+
+deviance_explained
+```
+
+
+
+
+
+
